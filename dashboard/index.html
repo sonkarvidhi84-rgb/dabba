@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Dabba · HSR-1 dispatch</title>
+  <meta name="description" content="Dabba live dispatch board for the HSR-1 dark store, Bengaluru">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap">
+  <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="wordmark">Dabba</span>
+      <span class="hubname">HSR-1 hub · Bengaluru</span>
+    </div>
+
+    <div class="clocks" aria-label="Clocks">
+      <div class="clock"><span class="clock-lbl">IST</span><span id="clock-ist" class="mono">--:--:--</span></div>
+      <div class="clock"><span class="clock-lbl">Sim</span><span id="clock-sim" class="mono">--:--:--</span></div>
+      <span id="sim-speed" class="chip mono" title="Sim seconds per wall second">SIM ×–</span>
+    </div>
+
+    <div id="health" class="health is-down" role="status" aria-live="polite">
+      <span class="health-dot" aria-hidden="true"></span>
+      <span class="health-label">Condense pipeline</span>
+      <span id="health-text" class="mono">connecting…</span>
+    </div>
+
+    <div class="injects" aria-label="Inject a disruption">
+      <span class="injects-lbl">Inject</span>
+      <button class="inject" data-kind="jam" data-zone="SILK_BOARD" title="Silk Board jam, ×0.3 for 12 sim-min">
+        <svg class="ring" viewBox="0 0 20 20" aria-hidden="true"><circle class="ring-bg" cx="10" cy="10" r="8"/><circle class="ring-fg" cx="10" cy="10" r="8"/></svg>
+        <span>Silk Board jam</span>
+      </button>
+      <button class="inject" data-kind="rain" title="City-wide rain, ×0.7 for 12 sim-min">
+        <svg class="ring" viewBox="0 0 20 20" aria-hidden="true"><circle class="ring-bg" cx="10" cy="10" r="8"/><circle class="ring-fg" cx="10" cy="10" r="8"/></svg>
+        <span>Rain</span>
+      </button>
+      <button class="inject" data-kind="breakdown" data-van="VAN-04" title="VAN-04 breaks down for 10 sim-min">
+        <svg class="ring" viewBox="0 0 20 20" aria-hidden="true"><circle class="ring-bg" cx="10" cy="10" r="8"/><circle class="ring-fg" cx="10" cy="10" r="8"/></svg>
+        <span>Breakdown VAN-04</span>
+      </button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <section class="left">
+      <div class="map-wrap">
+        <div id="map" class="map" aria-label="Live fleet map"></div>
+        <div id="map-fallback" class="map-fallback" hidden>Map tiles unavailable — fleet data still live in the panels.</div>
+        <div id="banners" class="banners" aria-live="polite"></div>
+        <div id="van-card" class="van-card" hidden></div>
+        <div class="legend" aria-hidden="true">
+          <span><i class="sw sw-ok"></i>on promise</span>
+          <span><i class="sw sw-risk"></i>slack &lt; 5 min</span>
+          <span><i class="sw sw-crit"></i>late / breakdown</span>
+          <span><i class="ln ln-plan"></i>Dabba route</span>
+          <span><i class="ln ln-ghost"></i>naive order</span>
+        </div>
+        <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+      </div>
+
+      <section id="drawer" class="drawer">
+        <header class="panel-head drawer-head">
+          <h2>Van timeline <span class="muted">· stops by ETA, next 60 sim-min</span></h2>
+          <button id="drawer-toggle" class="ghost-btn" aria-expanded="true" aria-controls="timeline">Hide</button>
+        </header>
+        <div id="timeline" class="timeline">
+          <div class="tl-axis" id="tl-axis"></div>
+          <div class="tl-rows" id="tl-rows"><div class="empty">Waiting for dispatch plans…</div></div>
+          <div class="tl-now" id="tl-now"><span>now</span></div>
+        </div>
+      </section>
+    </section>
+
+    <aside class="right">
+      <section class="kpis">
+        <div class="kpi kpi-hero">
+          <div class="kpi-lbl">Late deliveries prevented</div>
+          <div class="kpi-val mono" id="kpi-avoided">–</div>
+          <div class="kpi-sub" id="kpi-avoided-sub">orders Dabba pulled back onto their promise</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-lbl">On-time</div>
+          <div class="kpi-val mono"><span id="kpi-ontime">–</span><small>%</small></div>
+          <div class="kpi-sub mono" id="kpi-ontime-delta">vs naive –</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-lbl">Active orders</div>
+          <div class="kpi-val mono" id="kpi-active">–</div>
+          <div class="kpi-sub mono" id="kpi-active-sub">across – vans</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-lbl">Avg slack</div>
+          <div class="kpi-val mono"><span id="kpi-slack">–</span><small>min</small></div>
+          <div class="kpi-sub">to promise, open stops</div>
+        </div>
+      </section>
+
+      <section class="panel chart-panel">
+        <header class="panel-head">
+          <h2>Dabba vs naive dispatch <span class="muted">· on-time %</span></h2>
+          <div class="chart-key"><span class="key key-dabba">Dabba</span><span class="key key-naive">Naive</span></div>
+        </header>
+        <div id="chart" class="chart"><div class="empty">Comparison starts with the first KPI tick…</div></div>
+        <footer class="chart-foot">
+          <span id="chart-caption" class="muted">Same orders · same traffic · same travel model</span>
+          <span id="chart-km" class="mono"></span>
+        </footer>
+      </section>
+
+      <section class="feeds">
+        <section class="panel feed">
+          <header class="panel-head">
+            <h2>Dispatcher decisions</h2>
+            <span id="decision-count" class="count mono">0</span>
+          </header>
+          <div id="decisions" class="feed-list"><div class="empty">No re-plans yet. Dabba acts when a promise is at risk.</div></div>
+        </section>
+        <section class="panel feed">
+          <header class="panel-head">
+            <h2>Alerts</h2>
+            <span id="alert-count" class="count mono">0</span>
+          </header>
+          <div id="alerts" class="feed-list"><div class="empty">All promises holding.</div></div>
+        </section>
+      </section>
+
+      <section class="panel waterfall-panel">
+        <header class="panel-head">
+          <h2>Pipeline <span class="muted">· latest decision through Condense</span></h2>
+          <span id="wf-total" class="count mono">–</span>
+        </header>
+        <div id="waterfall" class="waterfall"><div class="empty">Trace appears with the first decision.</div></div>
+      </section>
+    </aside>
+  </main>
+
+  <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
