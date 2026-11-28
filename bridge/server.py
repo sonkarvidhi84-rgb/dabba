@@ -6,6 +6,10 @@ HTTP surface
                       {"type":"batch","items":[{"type":"fleet"|"plan"|"alert"|"kpi"|"traffic"|"decision","data":...}]}
                       frames, flushed at most 10 times per second
   POST /api/inject    {"kind":"jam"|"rain"|"breakdown","zoneId"?,"vanId"?} -> publishes traffic.raw (source "dashboard")
+                      breakdown without vanId: VAN-04 if it has open stops, else the busiest
+                      running van; jam on an already-jammed zone: next free hotspot; rain while
+                      raining: heavier (x0.55). The response's "note" says what was chosen.
+  GET  /api/state     full JSON snapshot (same shape as the first /ws frame) + health
   GET  /api/zones     hotspot polygons + hub for the map
   GET  /healthz       {"ok":true,"lastMsgAgeMs":...}
 
@@ -39,6 +43,7 @@ FLUSH_INTERVAL_S = 0.1          # deltas go out at most 10 Hz
 INJECT_COOLDOWN_S = 20.0        # per kind
 SEND_TIMEOUT_S = 2.0            # a client slower than this is dropped
 _STATIC_NAME = re.compile(r"^[A-Za-z0-9_.-]+\.(html|js|css|svg|png|ico|json|woff2?)$")
+_FLUSHER = web.AppKey("flusher", asyncio.Task) if hasattr(web, "AppKey") else "flusher"
 _VAN_ID = re.compile(r"^VAN-\d{1,3}$")
 _ZONE_ID = re.compile(r"^[A-Z0-9_]{2,40}$")
 
@@ -46,8 +51,37 @@ _ZONE_ID = re.compile(r"^[A-Z0-9_]{2,40}$")
 INJECT_PRESETS = {
     "jam": {"speedFactor": 0.3, "durationMin": 12, "zoneId": "SILK_BOARD"},
     "rain": {"speedFactor": 0.7, "durationMin": 12, "zoneId": "CITY"},
-    "breakdown": {"speedFactor": 0.0, "durationMin": 10, "vanId": "VAN-04"},
+    "breakdown": {"speedFactor": 0.0, "durationMin": 20, "vanId": "VAN-04"},
 }
+DOWNPOUR_FACTOR = 0.55          # rain injected while rain is already falling
+
+
+def choose_breakdown_van(preferred: str, stops: dict, broken: set) -> tuple[str, Optional[str]]:
+    """Van to break down so the inject visibly matters: `preferred` (VAN-04) if it has
+    open stops and is running, else the running van with the most open stops.
+    Returns (vanId, note-for-the-toast or None)."""
+    running = {v: n for v, n in stops.items() if v not in broken}
+    if running.get(preferred, 0) > 0:
+        return preferred, None
+    busy = sorted(((n, v) for v, n in running.items() if n > 0), key=lambda t: (-t[0], t[1]))
+    if busy:
+        n, van = busy[0]
+        why = "is already broken down" if preferred in broken else "has no open stops"
+        return van, f"{preferred} {why}, so {van} (busiest van, {n} open stop{'s' if n != 1 else ''}) broke down"
+    return preferred, None
+
+
+def choose_jam_zone(requested: str, hotspots: list, jammed: set) -> tuple[str, Optional[str]]:
+    """A second jam on an already-jammed junction changes nothing (the slowest event
+    wins), so jam the next free hotspot instead and say so."""
+    if requested not in jammed:
+        return requested, None
+    label = {z["zoneId"]: z["label"] for z in hotspots}
+    for z in hotspots:
+        if z["zoneId"] not in jammed:
+            return z["zoneId"], (f"{label.get(requested, requested)} is already jammed, "
+                                 f"so {z['label']} was jammed instead")
+    return requested, None
 
 
 # ---------------------------------------------------------------- config / bus
@@ -194,7 +228,8 @@ _event_seq = itertools.count(1)
 
 
 def build_inject_event(kind: str, zone_id: Optional[str], van_id: Optional[str],
-                       sim_now: Optional[datetime], zones: dict, van_zone: Optional[str] = None) -> dict:
+                       sim_now: Optional[datetime], zones: dict, van_zone: Optional[str] = None,
+                       speed_factor: Optional[float] = None, label: Optional[str] = None) -> dict:
     """Contract-shaped traffic.raw event for a dashboard injection (raises ValueError on bad input)."""
     if kind not in INJECT_PRESETS:
         raise ValueError("kind must be jam, rain or breakdown")
@@ -206,7 +241,8 @@ def build_inject_event(kind: str, zone_id: Optional[str], van_id: Optional[str],
         "eventId": f"TRF-D{int(time.time()) % 100000}{next(_event_seq)}",
         "ts": iso(datetime.now(timezone.utc)), "simTs": iso(sim_now),
         "kind": kind, "zoneId": None, "label": None, "polygon": None, "vanId": None,
-        "speedFactor": preset["speedFactor"], "durationMin": duration,
+        "speedFactor": preset["speedFactor"] if speed_factor is None else speed_factor,
+        "durationMin": duration,
         "until": iso(sim_now + timedelta(minutes=duration)),
         "source": "dashboard",
         "trace": [{"stage": "bridge", "ts_ms": now_ms()}],
@@ -220,7 +256,7 @@ def build_inject_event(kind: str, zone_id: Optional[str], van_id: Optional[str],
             raise ValueError(f"unknown zoneId {zid}")
         event.update(zoneId=zid, label=spot["label"], polygon=spot["polygon"])
     elif kind == "rain":
-        event.update(zoneId="CITY", label="City-wide rain")
+        event.update(zoneId="CITY", label=label or "City-wide rain")
     else:
         vid = (van_id or preset["vanId"]).upper()
         if not _VAN_ID.match(vid):
@@ -296,6 +332,7 @@ class Bridge:
         app.router.add_get("/ws", self.ws_handler)
         app.router.add_get("/healthz", self.healthz)
         app.router.add_get("/api/zones", self.api_zones)
+        app.router.add_get("/api/state", self.api_state)
         app.router.add_post("/api/inject", self.api_inject)
         app.router.add_get("/", self.static_handler)
         app.router.add_get("/{name}", self.static_handler)
@@ -304,11 +341,11 @@ class Bridge:
         return app
 
     async def _on_startup(self, app: web.Application) -> None:
-        app["flusher"] = asyncio.get_running_loop().create_task(self._flush_loop())
+        app[_FLUSHER] = asyncio.get_running_loop().create_task(self._flush_loop())
 
     async def _on_shutdown(self, app: web.Application) -> None:
         self._stop.set()
-        app["flusher"].cancel()
+        app[_FLUSHER].cancel()
         for ws in list(self.clients):
             await ws.close(code=1001, message=b"server shutdown")
 
@@ -385,9 +422,24 @@ class Bridge:
                                      status=429, headers={"Retry-After": str(math.ceil(wait))})
         zone_id = body.get("zoneId") if isinstance(body.get("zoneId"), str) else None
         van_id = body.get("vanId") if isinstance(body.get("vanId"), str) else None
+        if van_id and van_id.lower() == "auto":
+            van_id = None
+        # Pick a target that will visibly matter right now (and say so in `note`).
+        ctx = self.state.inject_context()
+        note, speed, label = None, None, None
+        if kind == "breakdown" and van_id is None:
+            van_id, note = choose_breakdown_van(INJECT_PRESETS["breakdown"]["vanId"],
+                                                ctx["stops"], ctx["broken"])
+        elif kind == "jam":
+            zone_id, note = choose_jam_zone((zone_id or INJECT_PRESETS["jam"]["zoneId"]).upper(),
+                                            self.zones["hotspots"], ctx["jammed"])
+        elif kind == "rain" and ctx["rain"]:
+            speed, label = DOWNPOUR_FACTOR, "Downpour (city-wide)"
+            note = f"rain was already falling, so it got heavier (×{DOWNPOUR_FACTOR:g})"
         try:
-            van_zone = self.state.van_zone((van_id or "VAN-04").upper()) if kind == "breakdown" else None
-            event = build_inject_event(kind, zone_id, van_id, self.state.latest_sim_ts(), self.zones, van_zone)
+            van_zone = self.state.van_zone(van_id.upper()) if kind == "breakdown" and van_id else None
+            event = build_inject_event(kind, zone_id, van_id, self.state.latest_sim_ts(), self.zones,
+                                       van_zone, speed_factor=speed, label=label)
         except ValueError as exc:
             return web.json_response({"ok": False, "error": str(exc)}, status=400)
 
@@ -398,8 +450,17 @@ class Bridge:
             log.error("inject publish failed (%s)", type(exc).__name__)
             return web.json_response({"ok": False, "error": "publish failed"}, status=502)
         self._last_inject[kind] = now
-        log.info("injected %s %s (%s)", kind, event["eventId"], key)
-        return web.json_response({"ok": True, "event": event, "cooldownSec": INJECT_COOLDOWN_S})
+        log.info("injected %s %s (%s)%s", kind, event["eventId"], key, f": {note}" if note else "")
+        return web.json_response({"ok": True, "event": event, "note": note,
+                                  "cooldownSec": INJECT_COOLDOWN_S})
+
+    async def api_state(self, request: web.Request) -> web.Response:
+        """Full JSON snapshot (same shape as the first /ws frame) for judges / debugging."""
+        body = self.state.snapshot()
+        body["health"] = self.state.health()
+        body["health"]["clients"] = len(self.clients)
+        return web.Response(text=json.dumps(body, default=str), content_type="application/json",
+                            headers={"Cache-Control": "no-store"})
 
     async def static_handler(self, request: web.Request) -> web.StreamResponse:
         name = request.match_info.get("name", "index.html")

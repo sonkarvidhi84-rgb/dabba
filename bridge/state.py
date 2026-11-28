@@ -335,8 +335,32 @@ class BridgeState:
             zone = st.get("zoneId")
             return zone if isinstance(zone, str) else None
 
+    def inject_context(self) -> dict:
+        """What /api/inject needs to pick a target that will visibly matter:
+        open stops per van, vans already broken down, zones already jammed, rain."""
+        with self._lock:
+            stops = {}
+            for van, plan in self.plans.items():
+                n = len([s for s in plan.get("stops") or [] if isinstance(s, dict)])
+                stops[van] = n
+            for van in self.fleet:
+                stops.setdefault(van, 0)
+            broken, jammed, rain = set(), set(), False
+            for ev in self.traffic.values():
+                kind = ev.get("kind")
+                if kind == "breakdown" and isinstance(ev.get("vanId"), str):
+                    broken.add(ev["vanId"])
+                elif kind == "jam" and isinstance(ev.get("zoneId"), str):
+                    jammed.add(ev["zoneId"])
+                elif kind == "rain":
+                    rain = True
+            for van, plan in self.plans.items():
+                if plan.get("available") is False:
+                    broken.add(van)
+            return {"stops": stops, "broken": broken, "jammed": jammed, "rain": rain}
+
     def snapshot(self) -> dict:
-        """Full state for a freshly connected client."""
+        """Full state for a freshly connected client (also served as GET /api/state)."""
         with self._lock:
             age = None if self.last_msg_wall_ms is None else now_ms() - self.last_msg_wall_ms
             return {

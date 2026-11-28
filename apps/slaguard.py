@@ -193,7 +193,7 @@ class SlaGuardApp:
         if v is not None and v.lat is not None:
             where = f" near {zone_label(zone_of(v.lat, v.lon))}"
         mins = max(0.0, (ev.until_ms - max(now, ev.start_ms)) / MIN_MS)
-        impact = (f"{n} stop(s) being re-routed to other vans" if n
+        impact = (f"{n} open stop(s) being re-planned" if n
                   else "no open stops affected")
         self.emit("breakdown", "critical", {"trace": msg.get("trace")}, van_id=ev.van_id,
                   key=ev.event_id,

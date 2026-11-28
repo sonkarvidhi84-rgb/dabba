@@ -1,0 +1,193 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1400 800" width="1400" height="800" role="img" aria-labelledby="t d">
+  <title id="t">Dabba architecture</title>
+  <desc id="d">Data generator, fleetstate, dispatcher, slaguard and the Split utility run on Condense and talk through vidhi.* Kafka topics on the Condense-managed kafka-sandbox. A bridge outside Condense consumes the output topics and serves the dashboard over WebSocket; dashboard injects go back into vidhi.traffic.raw.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#334155"/>
+    </marker>
+    <marker id="arrowAmber" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#B45309"/>
+    </marker>
+    <marker id="arrowBlue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#2563EB"/>
+    </marker>
+    <style>
+      text { font-family: Inter, "Segoe UI", Helvetica, Arial, sans-serif; fill: #0F172A; }
+      .h1 { font-size: 22px; font-weight: 700; }
+      .sub { font-size: 13px; fill: #475569; }
+      .name { font-size: 16px; font-weight: 700; }
+      .kind { font-size: 10.5px; font-weight: 600; fill: #475569; }
+      .body { font-size: 12px; fill: #334155; }
+      .mono { font-family: "JetBrains Mono", Consolas, "Courier New", monospace; }
+      .pilltext { font-family: "JetBrains Mono", Consolas, "Courier New", monospace; font-size: 11px; fill: #0F172A; }
+      .pill { fill: #FFFFFF; stroke: #94A3B8; stroke-width: 1; }
+      .flow { fill: none; stroke: #334155; stroke-width: 1.8; }
+      .traffic { fill: none; stroke: #B45309; stroke-width: 1.6; stroke-dasharray: 6 4; }
+      .http { fill: none; stroke: #2563EB; stroke-width: 1.8; }
+      .boundary-label { font-size: 13px; font-weight: 700; fill: #0E7490; }
+      .note { font-size: 11.5px; fill: #475569; }
+      .legend { font-size: 12px; fill: #334155; }
+    </style>
+  </defs>
+
+  <rect x="0" y="0" width="1400" height="800" fill="#F8FAFC"/>
+
+  <!-- Title -->
+  <text x="25" y="44" class="h1">Dabba: real-time dispatch pipeline</text>
+  <text x="1375" y="44" class="sub" text-anchor="end">Hub HSR-1, HSR Layout, Bengaluru · every arrow inside the boundary is a Kafka topic</text>
+
+  <!-- Condense boundary -->
+  <rect x="25" y="75" width="1010" height="615" rx="14" fill="#F0FDFA" stroke="#0E7490" stroke-width="2" stroke-dasharray="10 6"/>
+  <text x="45" y="99" class="boundary-label">Runs on Condense · Condense-managed Kafka (kafka-sandbox) · topic ACL prefix vidhi.</text>
+  <text x="45" y="680" class="note">One container image (Dockerfile). The ROLE env var picks the app; consumer groups are vidhi.&lt;role&gt;.</text>
+
+  <!-- ===================== nodes ===================== -->
+  <!-- gen -->
+  <rect x="50" y="330" width="190" height="150" rx="10" fill="#FFF4E5" stroke="#E07B00" stroke-width="2"/>
+  <text x="145" y="358" class="name" text-anchor="middle">gen</text>
+  <text x="145" y="377" class="kind" text-anchor="middle">Custom Input Connector</text>
+  <text x="145" y="400" class="body" text-anchor="middle">Simulated dark store:</text>
+  <text x="145" y="417" class="body" text-anchor="middle">8 vans, orders, scenario</text>
+  <text x="145" y="434" class="body" text-anchor="middle">GPS ping / van / second</text>
+  <text x="145" y="451" class="body" text-anchor="middle">vans drive the latest plan</text>
+
+  <!-- fleetstate -->
+  <rect x="410" y="130" width="200" height="100" rx="10" fill="#E6FAF8" stroke="#0E9F92" stroke-width="2"/>
+  <text x="510" y="157" class="name" text-anchor="middle">fleetstate</text>
+  <text x="510" y="176" class="kind" text-anchor="middle">Custom Transform · ROLE=fleetstate</text>
+  <text x="510" y="198" class="body" text-anchor="middle">live position, EMA speed,</text>
+  <text x="510" y="215" class="body" text-anchor="middle">zone, traffic factor, latency</text>
+
+  <!-- dispatcher -->
+  <rect x="410" y="330" width="200" height="150" rx="10" fill="#E6FAF8" stroke="#0E9F92" stroke-width="2"/>
+  <text x="510" y="358" class="name" text-anchor="middle">dispatcher</text>
+  <text x="510" y="377" class="kind" text-anchor="middle">Custom Transform · ROLE=dispatcher</text>
+  <text x="510" y="400" class="body" text-anchor="middle">cheapest feasible insertion</text>
+  <text x="510" y="417" class="body" text-anchor="middle">relocate + 2-opt local search</text>
+  <text x="510" y="434" class="body" text-anchor="middle">ETA walk + breach risk</text>
+  <text x="510" y="458" class="body" text-anchor="middle" font-weight="600">+ naive shadow fleet</text>
+
+  <!-- slaguard -->
+  <rect x="750" y="130" width="200" height="100" rx="10" fill="#E6FAF8" stroke="#0E9F92" stroke-width="2"/>
+  <text x="850" y="157" class="name" text-anchor="middle">slaguard</text>
+  <text x="850" y="176" class="kind" text-anchor="middle">Custom Transform · ROLE=slaguard</text>
+  <text x="850" y="198" class="body" text-anchor="middle">independent risk check,</text>
+  <text x="850" y="215" class="body" text-anchor="middle">hysteresis, alert cooldowns</text>
+
+  <!-- split / alertrouter -->
+  <rect x="750" y="330" width="200" height="150" rx="10" fill="#EEF2FF" stroke="#4F46E5" stroke-width="2"/>
+  <text x="850" y="358" class="name" text-anchor="middle">Split utility</text>
+  <text x="850" y="377" class="kind" text-anchor="middle">or ROLE=alertrouter fallback</text>
+  <text x="850" y="400" class="body mono" text-anchor="middle" font-size="11">severity == "critical"</text>
+  <text x="850" y="418" class="body mono" text-anchor="middle" font-size="11">→ vidhi.alerts.critical</text>
+  <text x="850" y="438" class="body" text-anchor="middle">otherwise</text>
+  <text x="850" y="456" class="body mono" text-anchor="middle" font-size="11">→ vidhi.alerts.info</text>
+
+  <!-- traffic.raw bar -->
+  <rect x="50" y="630" width="965" height="26" rx="13" fill="#FEF3C7" stroke="#B45309" stroke-width="1.5"/>
+  <text x="532" y="647.5" class="pilltext" text-anchor="middle" font-size="12">vidhi.traffic.raw · jam · rain · breakdown · clear (from gen's scenario and from dashboard injects)</text>
+
+  <!-- ===================== Kafka flows ===================== -->
+  <!-- gen -> fleetstate : gps.raw -->
+  <path class="flow" d="M145,330 V180 H406" marker-end="url(#arrow)"/>
+  <rect class="pill" x="249.5" y="171" width="101" height="18" rx="9"/>
+  <text class="pilltext" x="300" y="183.8" text-anchor="middle">vidhi.gps.raw</text>
+
+  <!-- gen -> dispatcher : orders.raw -->
+  <path class="flow" d="M240,385 H406" marker-end="url(#arrow)"/>
+  <rect class="pill" x="251.5" y="376" width="121" height="18" rx="9"/>
+  <text class="pilltext" x="312" y="388.8" text-anchor="middle">vidhi.orders.raw</text>
+
+  <!-- dispatcher -> gen : dispatch.plan (closed loop) -->
+  <path class="flow" d="M410,445 H244" marker-end="url(#arrow)"/>
+  <rect class="pill" x="244.5" y="436" width="141" height="18" rx="9"/>
+  <text class="pilltext" x="315" y="448.8" text-anchor="middle">vidhi.dispatch.plan</text>
+  <text x="315" y="472" class="note" text-anchor="middle" font-style="italic">closed loop</text>
+
+  <!-- fleetstate -> dispatcher : fleet.state -->
+  <path class="flow" d="M510,230 V326" marker-end="url(#arrow)"/>
+  <rect class="pill" x="446" y="271" width="128" height="18" rx="9"/>
+  <text class="pilltext" x="510" y="283.8" text-anchor="middle">vidhi.fleet.state</text>
+
+  <!-- fleetstate -> slaguard : fleet.state -->
+  <path class="flow" d="M610,170 H746" marker-end="url(#arrow)"/>
+  <rect class="pill" x="616" y="161" width="128" height="18" rx="9"/>
+  <text class="pilltext" x="680" y="173.8" text-anchor="middle">vidhi.fleet.state</text>
+
+  <!-- dispatcher -> slaguard : dispatch.plan -->
+  <path class="flow" d="M610,345 L768,236" marker-end="url(#arrow)"/>
+  <rect class="pill" x="619.5" y="281" width="141" height="18" rx="9"/>
+  <text class="pilltext" x="690" y="293.8" text-anchor="middle">vidhi.dispatch.plan</text>
+
+  <!-- slaguard -> split : alerts.raw -->
+  <path class="flow" d="M850,230 V326" marker-end="url(#arrow)"/>
+  <rect class="pill" x="789.5" y="271" width="121" height="18" rx="9"/>
+  <text class="pilltext" x="850" y="283.8" text-anchor="middle">vidhi.alerts.raw</text>
+  <text x="866" y="250" class="note" text-anchor="middle">also reads orders.raw, traffic.raw</text>
+
+  <!-- ===================== traffic.raw consumers ===================== -->
+  <path class="traffic" d="M145,486 V626" marker-start="url(#arrowAmber)" marker-end="url(#arrowAmber)"/>
+  <path class="traffic" d="M392,630 V205 H406" marker-end="url(#arrowAmber)"/>
+  <path class="traffic" d="M450,630 V484" marker-end="url(#arrowAmber)"/>
+  <path class="traffic" d="M975,630 V185 H954" marker-end="url(#arrowAmber)"/>
+
+  <!-- ===================== outputs to the bridge ===================== -->
+  <path class="flow" d="M510,130 V112 H1005 V530 H560 V484" marker-end="none"/>
+  <path class="flow" d="M950,405 H1005"/>
+  <path class="flow" d="M1005,380 H1091" marker-end="url(#arrow)"/>
+  <circle cx="1005" cy="380" r="3.5" fill="#334155"/>
+  <rect class="pill" x="776" y="103" width="128" height="18" rx="9"/>
+  <text class="pilltext" x="840" y="115.8" text-anchor="middle">vidhi.fleet.state</text>
+  <rect class="pill" x="622" y="521" width="276" height="18" rx="9"/>
+  <text class="pilltext" x="760" y="533.8" text-anchor="middle">vidhi.dispatch.plan · vidhi.kpi.compare</text>
+  <text x="1048" y="372" class="note" text-anchor="middle">SASL</text>
+
+  <!-- inject: bridge -> traffic.raw -->
+  <path class="http" d="M1095,440 H1065 V643 H1019" marker-end="url(#arrowBlue)"/>
+  <text x="1059" y="600" class="note" fill="#2563EB" text-anchor="end">publish</text>
+  <text x="1059" y="615" class="note" fill="#2563EB" text-anchor="end">inject</text>
+
+  <!-- ===================== outside Condense ===================== -->
+  <rect x="1095" y="300" width="280" height="160" rx="10" fill="#F1F5F9" stroke="#475569" stroke-width="2"/>
+  <text x="1235" y="327" class="name" text-anchor="middle">bridge</text>
+  <text x="1235" y="346" class="kind" text-anchor="middle">aiohttp + kafka-python · outside Condense</text>
+  <text x="1235" y="368" class="body" text-anchor="middle">consumes fleet.state, dispatch.plan,</text>
+  <text x="1235" y="385" class="body" text-anchor="middle">kpi.compare, alerts.*, traffic.raw</text>
+  <text x="1235" y="402" class="body" text-anchor="middle">(alerts.raw/critical/info, dedup by id)</text>
+  <text x="1235" y="424" class="body" text-anchor="middle">snapshot + deltas, at most 10 Hz</text>
+  <text x="1235" y="444" class="body" text-anchor="middle">POST /api/inject → vidhi.traffic.raw</text>
+
+  <rect x="1095" y="540" width="280" height="150" rx="10" fill="#FFFFFF" stroke="#475569" stroke-width="2"/>
+  <text x="1235" y="567" class="name" text-anchor="middle">Dispatcher dashboard</text>
+  <text x="1235" y="586" class="kind" text-anchor="middle">browser · MapLibre GL JS</text>
+  <text x="1235" y="608" class="body" text-anchor="middle">live map, routes, naive ghost route</text>
+  <text x="1235" y="625" class="body" text-anchor="middle">KPIs, Dabba vs naive on-time chart</text>
+  <text x="1235" y="642" class="body" text-anchor="middle">decisions, alerts, pipeline waterfall</text>
+  <text x="1235" y="664" class="body" text-anchor="middle">buttons: jam · rain · breakdown</text>
+
+  <path class="http" d="M1185,460 V536" marker-end="url(#arrowBlue)"/>
+  <rect class="pill" x="1134.5" y="491" width="101" height="18" rx="9" stroke="#2563EB"/>
+  <text class="pilltext" x="1185" y="503.8" text-anchor="middle">WebSocket /ws</text>
+  <path class="http" d="M1305,540 V464" marker-end="url(#arrowBlue)"/>
+  <rect class="pill" x="1244.5" y="491" width="121" height="18" rx="9" stroke="#2563EB"/>
+  <text class="pilltext" x="1305" y="503.8" text-anchor="middle">POST /api/inject</text>
+
+  <!-- ===================== legend ===================== -->
+  <g transform="translate(25,722)">
+    <rect x="0" y="0" width="18" height="14" rx="3" fill="#FFF4E5" stroke="#E07B00" stroke-width="1.5"/>
+    <text x="26" y="12" class="legend">Condense Custom Input Connector</text>
+    <rect x="250" y="0" width="18" height="14" rx="3" fill="#E6FAF8" stroke="#0E9F92" stroke-width="1.5"/>
+    <text x="276" y="12" class="legend">Condense Custom Transform (one image, deployed 3 times)</text>
+    <rect x="640" y="0" width="18" height="14" rx="3" fill="#EEF2FF" stroke="#4F46E5" stroke-width="1.5"/>
+    <text x="666" y="12" class="legend">Condense Split utility (or ROLE=alertrouter)</text>
+    <rect x="975" y="0" width="18" height="14" rx="3" fill="#F1F5F9" stroke="#475569" stroke-width="1.5"/>
+    <text x="1001" y="12" class="legend">Runs outside Condense</text>
+
+    <line x1="0" y1="44" x2="36" y2="44" class="flow" marker-end="url(#arrow)"/>
+    <text x="46" y="48" class="legend">Kafka topic (all prefixed vidhi.)</text>
+    <line x1="250" y1="44" x2="286" y2="44" class="traffic" marker-end="url(#arrowAmber)"/>
+    <text x="296" y="48" class="legend">vidhi.traffic.raw (read by gen, fleetstate, dispatcher, slaguard, bridge)</text>
+    <line x1="760" y1="44" x2="796" y2="44" class="http" marker-end="url(#arrowBlue)"/>
+    <text x="806" y="48" class="legend">HTTP / WebSocket</text>
+  </g>
+</svg>

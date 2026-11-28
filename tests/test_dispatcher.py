@@ -148,12 +148,13 @@ def test_breakdown_relocates_all_stops():
     h.fleet("VAN-02", HUB_LAT, HUB_LON)
     h.fleet("VAN-03", 12.93, 77.66)
     for i in range(3):
-        h.order(f"K{i}", KORA[0] + 0.002 * i, KORA[1], promise_min=90)
+        h.order(f"K{i}", KORA[0] + 0.002 * i, KORA[1], promise_min=25)
     h.drain()
     assert h.app.vans["VAN-01"].stops, "test setup: VAN-01 should own the Koramangala stops"
     owned = list(h.app.vans["VAN-01"].stops)
+    # a long breakdown would make every stop late: all of them go to other vans
     h.app.on_message("traffic.raw", {"kind": "breakdown", "eventId": "BRK-1", "zoneId": "VAN",
-                                     "vanId": "VAN-01", "durationMin": 10,
+                                     "vanId": "VAN-01", "durationMin": 30,
                                      "simTs": iso_utc(h.sim())})
     plans = h.drain()
     assert h.app.vans["VAN-01"].stops == []
@@ -164,9 +165,32 @@ def test_breakdown_relocates_all_stops():
     assert sorted(d["orderId"] for d in moves) == sorted(owned)
     assert all(d["fromVan"] == "VAN-01" and d["toVan"] != "VAN-01" for d in moves)
     assert all("VAN-01 broke down" in d["explain"] for d in moves)
+    # deltaMin is the real change in arrival time: sooner than waiting 30 min
+    assert all(d["deltaMin"] is not None and d["deltaMin"] < 0 for d in moves)
+    assert all("costDeltaMin" in d for d in moves)
     # a new order is not given to the broken van
     h.order("K9", *KORA)
     assert "K9" not in h.app.vans["VAN-01"].stops
+
+
+def test_short_breakdown_keeps_stops_when_waiting_is_better():
+    h = Harness(vans=3)
+    h.fleet("VAN-01", KORA[0], KORA[1] + 0.01)
+    h.fleet("VAN-02", HUB_LAT, HUB_LON)
+    h.fleet("VAN-03", 12.93, 77.66)
+    for i in range(3):
+        h.order(f"K{i}", KORA[0] + 0.002 * i, KORA[1], promise_min=90)
+    h.drain()
+    owned = list(h.app.vans["VAN-01"].stops)
+    assert owned
+    h.app.on_message("traffic.raw", {"kind": "breakdown", "eventId": "BRK-2", "zoneId": "VAN",
+                                     "vanId": "VAN-01", "durationMin": 5,
+                                     "simTs": iso_utc(h.sim())})
+    plans = h.drain()
+    # 90-min promises survive a 5-min stop; a cross-town detour would not help anyone
+    assert h.app.vans["VAN-01"].stops == owned
+    assert not [p for p in plans if p["decision"]]
+    assert any(p["vanId"] == "VAN-01" and p["available"] is False for p in plans)
 
 
 def test_jam_triggers_move_with_traffic_explain():
@@ -204,6 +228,65 @@ def test_jam_triggers_move_with_traffic_explain():
     assert "Silk Board jam (×0.3)" in d["explain"]
     # cooldown: the order cannot be moved again for 5 sim-min
     assert not app._can_move("J1", "VAN-02")
+
+
+def _jam_setup(orders):
+    """VAN-01 west of Silk Board owns `orders` (oid -> (lat, lon, promise_min));
+    VAN-02 waits at the hub east of the junction. Returns the harness after the
+    jam's phase-1 re-emit has been drained (phase-1 plans returned too)."""
+    h = Harness(vans=2)
+    app = h.app
+    h.fleet("VAN-01", 12.9170, 77.6050)
+    h.fleet("VAN-02", HUB_LAT, HUB_LON)
+    now = h.sim()
+    for oid, (lat, lon, pmin) in orders.items():
+        app.orders[oid] = {"orderId": oid, "lat": lat, "lon": lon,
+                           "promise_ms": now + pmin * MIN_MS, "serviceMin": 3, "items": 2,
+                           "priority": "express", "area": "HSR"}
+    app.vans["VAN-01"].stops = list(orders)
+    app.on_message("traffic.raw", {"kind": "jam", "eventId": "TRF-1", "zoneId": "SILK_BOARD",
+                                   "label": "Silk Board junction", "speedFactor": 0.3,
+                                   "durationMin": 15, "simTs": iso_utc(now)})
+    h.advance(1000)
+    app.on_tick(h.wall[0])
+    return h, h.drain()
+
+
+def test_move_delta_is_real_eta_minutes_not_cost():
+    h, phase1 = _jam_setup({"J1": (HSR_S3[0], HSR_S3[1], 18)})
+    eta_before = next(s for p in phase1 if p["vanId"] == "VAN-01"
+                      for s in p["stops"] if s["orderId"] == "J1")["eta"]
+    h.advance(1600)
+    h.app.on_tick(h.wall[0])
+    plans = h.drain()
+    p2 = next(p for p in plans if p["vanId"] == "VAN-02")
+    d = p2["decision"]
+    eta_after = next(s for s in p2["stops"] if s["orderId"] == "J1")["eta"]
+    from lib.sim import parse_iso_ms
+    real = (parse_iso_ms(eta_after) - parse_iso_ms(eta_before)) / MIN_MS
+    assert d["deltaMin"] < 0
+    assert abs(d["deltaMin"] - real) < 0.3          # arrival change, in minutes
+    assert d["costDeltaMin"] < 0 and d["costDeltaMin"] != d["deltaMin"]  # cost kept separately
+    assert f"arrives {abs(d['deltaMin']):g} min sooner" in d["explain"]
+    assert "cost-min" not in d["explain"]
+
+
+def test_two_moves_to_one_van_emit_two_decisions():
+    h, _ = _jam_setup({"J1": (HSR_S3[0], HSR_S3[1], 18),
+                       "J2": (HSR_S3[0] - 0.003, HSR_S3[1] + 0.002, 20)})
+    h.advance(1600)
+    h.app.on_tick(h.wall[0])
+    plans = h.drain()
+    assert sorted(h.app.vans["VAN-02"].stops) == ["J1", "J2"]
+    to_van2 = [p["decision"] for p in plans if p["vanId"] == "VAN-02" and p["decision"]]
+    moved = sorted(d["orderId"] for d in to_van2 if d["action"] == "move")
+    assert moved == ["J1", "J2"]                     # one plan message per decision
+    versions = [p["planVersion"] for p in plans if p["vanId"] == "VAN-02"]
+    assert versions == sorted(versions) and len(set(versions)) == len(versions)
+    # the source van announces both moves too (the bridge dedups by decision content)
+    from_van1 = sorted(p["decision"]["orderId"] for p in plans
+                       if p["vanId"] == "VAN-01" and p["decision"])
+    assert from_van1 == ["J1", "J2"]
 
 
 def test_route_causes_and_phrase():

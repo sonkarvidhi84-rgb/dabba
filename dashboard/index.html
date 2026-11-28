@@ -32,17 +32,17 @@
 
     <div class="injects" aria-label="Inject a disruption">
       <span class="injects-lbl">Inject</span>
-      <button class="inject" data-kind="jam" data-zone="SILK_BOARD" title="Silk Board jam, ×0.3 for 12 sim-min">
+      <button class="inject" data-kind="jam" data-zone="SILK_BOARD" title="Silk Board jam, ×0.3 for 12 sim-min (next free junction if Silk Board is already jammed)">
         <svg class="ring" viewBox="0 0 20 20" aria-hidden="true"><circle class="ring-bg" cx="10" cy="10" r="8"/><circle class="ring-fg" cx="10" cy="10" r="8"/></svg>
         <span>Silk Board jam</span>
       </button>
-      <button class="inject" data-kind="rain" title="City-wide rain, ×0.7 for 12 sim-min">
+      <button class="inject" data-kind="rain" title="City-wide rain, ×0.7 for 12 sim-min (×0.55 if it is already raining)">
         <svg class="ring" viewBox="0 0 20 20" aria-hidden="true"><circle class="ring-bg" cx="10" cy="10" r="8"/><circle class="ring-fg" cx="10" cy="10" r="8"/></svg>
         <span>Rain</span>
       </button>
-      <button class="inject" data-kind="breakdown" data-van="VAN-04" title="VAN-04 breaks down for 10 sim-min">
+      <button class="inject" data-kind="breakdown" title="VAN-04 breaks down for 20 sim-min (the busiest van instead if VAN-04 has no open stops)">
         <svg class="ring" viewBox="0 0 20 20" aria-hidden="true"><circle class="ring-bg" cx="10" cy="10" r="8"/><circle class="ring-fg" cx="10" cy="10" r="8"/></svg>
-        <span>Breakdown VAN-04</span>
+        <span>Van breakdown</span>
       </button>
     </div>
   </header>
@@ -80,9 +80,15 @@
     <aside class="right">
       <section class="kpis">
         <div class="kpi kpi-hero">
-          <div class="kpi-lbl">Late deliveries prevented</div>
           <div class="kpi-val mono" id="kpi-avoided">–</div>
-          <div class="kpi-sub" id="kpi-avoided-sub">orders Dabba pulled back onto their promise</div>
+          <div class="hero-text">
+            <div class="kpi-lbl">Late deliveries prevented</div>
+            <div class="hero-def">on time with Dabba, late or running late under naive dispatch</div>
+            <div class="hero-compare mono" id="kpi-compare" title="Late = delivered after promise. At risk = open order whose traffic-aware ETA is already past its promise.">
+              <span class="arm arm-naive"><b>Naive</b> <span id="kpi-naive-late">–</span> late + <span id="kpi-naive-risk">–</span> at risk</span>
+              <span class="arm arm-dabba"><b>Dabba</b> <span id="kpi-dabba-late">–</span> late + <span id="kpi-dabba-risk">–</span> at risk</span>
+            </div>
+          </div>
         </div>
         <div class="kpi">
           <div class="kpi-lbl">On-time</div>
@@ -126,7 +132,7 @@
             <h2>Alerts</h2>
             <span id="alert-count" class="count mono">0</span>
           </header>
-          <div id="alerts" class="feed-list"><div class="empty">All promises holding.</div></div>
+          <div id="alerts" class="feed-list"><div class="empty">All promises on track.</div></div>
         </section>
       </section>
 

@@ -79,6 +79,7 @@ MAX_NAIVE_GAP_MS = 10 * MIN_MS  # never integrate more than this in one tick
 JUMP_KM = 3.0                  # ignore GPS jumps larger than this for km KPIs
 RESYNC_TIMEOUT_S = 15.0
 RESYNC_IDLE_S = 2.0
+BREAKDOWN_MOVE_MARGIN_MIN = 0.5  # relocate a broken van's stop only if it saves this much cost
 
 
 # --------------------------------------------------------------------------
@@ -171,7 +172,7 @@ def fmt_min(x: Optional[float]) -> str:
 
 
 def fmt_signed(x: float) -> str:
-    return ("+" if x >= 0 else "−") + fmt_min(abs(x))
+    return ("+" if x >= -0.05 else "−") + fmt_min(abs(x) if abs(x) >= 0.05 else 0.0)
 
 
 def parse_order(msg: dict, now_ms: int) -> Optional[dict]:
@@ -675,18 +676,32 @@ class DispatcherApp:
             if ins is None:
                 stuck.append(oid)
                 continue
+            # Waiting out a short breakdown can beat a long detour on another van:
+            # move only if the receiving van does better than the broken van would
+            # once it is back on the road (same cost function as everywhere else).
+            bv = self.plan_view(van, now)
+            keep_cost = (route_cost(bv, None, now, self.traffic).total
+                         - route_cost(bv, remove_stop(bv.stops, oid)[0], now, self.traffic).total)
+            if ins.delta_cost >= keep_cost - BREAKDOWN_MOVE_MARGIN_MIN:
+                stuck.append(oid)
+                continue
             van.stops.remove(oid)
             self._set_stops(ins.van_id, ins.new_stops)
             self.last_move[oid] = now
             e = ins.eta
+            eta_delta = (None if risk_before is None
+                         else round((e.eta_ms - risk_before.eta_ms) / MIN_MS, 1))
             explain = (f"Moved {oid} ({stop.get('area', '?')}) {van.van_id}→{ins.van_id}: "
                        f"{van.van_id} broke down ({fmt_min(mins)} min); {ins.van_id} detour "
                        f"{fmt_signed(ins.detour_min)} min")
+            if eta_delta is not None and eta_delta <= -0.5:
+                explain += f", arrives {fmt_min(-eta_delta)} min sooner"
             if e.slack_min is not None:
                 explain += (f", keeps {fmt_min(e.slack_min)} min slack" if e.slack_min >= 0
                             else f", {fmt_min(-e.slack_min)} min late (best available)")
             decision = {"action": "move", "orderId": oid, "fromVan": van.van_id,
-                        "toVan": ins.van_id, "deltaMin": round(ins.delta_cost, 1),
+                        "toVan": ins.van_id, "deltaMin": eta_delta,
+                        "costDeltaMin": round(ins.delta_cost, 1),
                         "riskBefore": risk_before.risk_pct if risk_before else None,
                         "riskAfter": e.risk_pct, "explain": explain}
             moved.append(oid)
@@ -708,7 +723,10 @@ class DispatcherApp:
         fleet = self.fleet_view(now)
         before_ids = {vp.van_id: [s["orderId"] for s in vp.stops] for vp in fleet}
         res = improve(fleet, now, self.traffic, can_move=self._can_move)
-        changed: dict[str, dict] = {}
+        # vanId -> every decision touching it (moves first, then resequences). Each
+        # decision goes out as its own dispatch.plan, so two orders moved onto the
+        # same van in one search show up as two decisions downstream.
+        changed: dict[str, list[dict]] = {}
         if res.improved:
             by_id = {vp.van_id: vp for vp in fleet}
             for vp in res.vans:
@@ -718,23 +736,24 @@ class DispatcherApp:
                 mv = dict(mv)
                 mv["explain"] = self._explain_move(mv, by_id, res, now)
                 self.last_move[mv["orderId"]] = now
-                for vid in (mv.get("fromVan"), mv.get("toVan")):
-                    # a van keeps its most important decision: move beats resequence
-                    if vid and (vid not in changed or changed[vid]["action"] != "move"):
-                        changed[vid] = mv
+                for vid in dict.fromkeys((mv.get("fromVan"), mv.get("toVan"))):
+                    if vid:
+                        changed.setdefault(vid, []).append(mv)
+            for decs in changed.values():
+                decs.sort(key=lambda d: d["action"] != "move")  # stable: moves first
             log.info("replan (%s): %d move(s), cost %.1f -> %.1f in %.0f ms", reason_hint,
                      len(res.moves), res.cost_before, res.cost_after, res.elapsed_ms)
         targets = list(self.vans) if emit_all else list(changed)
         for vid in targets:
-            mv = changed.get(vid)
-            if reason_hint in ("traffic", "periodic"):
-                reason = "traffic" if reason_hint == "traffic" else (
-                    "periodic" if mv is None else
-                    ("reassign" if mv["action"] == "move" else "resequence"))
-            else:
-                reason = "reassign" if (mv and mv["action"] == "move") else "resequence"
             src = src_msg or self.vans[vid].last_trace_msg
-            self.emit_plan(vid, reason, mv, src)
+            for mv in changed.get(vid) or [None]:
+                if reason_hint == "traffic":
+                    reason = "traffic"
+                elif mv is None:
+                    reason = "periodic" if reason_hint == "periodic" else "resequence"
+                else:
+                    reason = "reassign" if mv["action"] == "move" else "resequence"
+                self.emit_plan(vid, reason, mv, src)
         return res.moves
 
     def _explain_move(self, mv: dict, before: dict, res, now: int) -> str:
@@ -756,6 +775,17 @@ class DispatcherApp:
                     free = eta_walk(src.lat, src.lon, src.stops, now, None, delay_min)
                     delay = (with_t[idx].eta_ms - free[idx].eta_ms) / MIN_MS
         risk = f"risk {mv.get('riskBefore')}%→{mv.get('riskAfter')}%"
+        d_eta = mv.get("deltaMin")
+        if d_eta is None:
+            eta_txt = ""
+        elif d_eta <= -0.05:
+            eta_txt = f", arrives {fmt_min(-d_eta)} min sooner"
+        elif d_eta >= 0.05:
+            eta_txt = (f", arrives {fmt_min(d_eta)} min later but frees {mv['fromVan']}"
+                       if mv["action"] == "move" else
+                       f", arrives {fmt_min(d_eta)} min later so other stops gain")
+        else:
+            eta_txt = ", same arrival"
         if mv["action"] == "move":
             head = f"Moved {oid} ({area}) {mv['fromVan']}→{mv['toVan']}: "
             if cause:
@@ -773,11 +803,11 @@ class DispatcherApp:
                 tail = f"; {mv['toVan']} detour {fmt_signed(detour)} min"
                 if e is not None and e.slack_min is not None and e.slack_min >= 0:
                     tail += f", keeps {fmt_min(e.slack_min)} min slack"
-            return f"{head}{tail} ({risk}, saves {fmt_min(-mv['deltaMin'])} cost-min)"
+            return f"{head}{tail} ({risk}{eta_txt})"
         # resequence
         why = f" to dodge {cause}" if cause else ""
-        return (f"Resequenced {mv['fromVan']}: {oid} ({area}) reordered{why}; saves "
-                f"{fmt_min(-mv['deltaMin'])} cost-min ({risk})")
+        verb = "brought forward" if d_eta is not None and d_eta < 0 else "reordered"
+        return f"Resequenced {mv['fromVan']}: {oid} ({area}) {verb}{why} ({risk}{eta_txt})"
 
     # ---- output -----------------------------------------------------------
     def build_plan(self, van_id: str, reason: str, decision: Optional[dict],
@@ -817,6 +847,11 @@ class DispatcherApp:
             etas.extend(eta_walk(vp.lat, vp.lon, vp.stops, now, self.traffic,
                                  vp.start_delay_min(now)))
         slacks = [e.slack_min for e in etas if e.slack_min is not None]
+        # open orders whose traffic-aware ETA is already past the promise (both arms
+        # use the same eta_walk), so the dashboard can show "late + at risk" honestly
+        # before the late deliveries themselves materialise
+        dabba_pred = sum(1 for e in etas if e.slack_min is not None and e.slack_min < 0)
+        dabba_pred += sum(1 for o in self.unassigned if o in self.orders)  # no van yet: count as at risk
         naive_pred = self.naive.predicted_late(now, self.traffic)
         avoided = [oid for oid, on_time in self.done.items() if on_time and (
             self.naive.outcome.get(oid) is False or oid in naive_pred)]
@@ -830,6 +865,7 @@ class DispatcherApp:
             "v": 1, "ts": iso_utc(self.wall()), "simTs": iso_utc(now), "hubId": HUB_ID,
             "dabba": {"onTimePct": pct(self.delivered, self.late), "delivered": self.delivered,
                       "late": self.late, "activeOrders": len(self.orders),
+                      "predictedLate": dabba_pred,
                       "avgSlackMin": round(sum(slacks) / len(slacks), 1) if slacks else None,
                       "km": round(self.dabba_km, 1)},
             "naive": {"onTimePct": pct(self.naive.delivered, self.naive.late),

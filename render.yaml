@@ -1,0 +1,34 @@
+# Render blueprint for the Dabba bridge + dashboard (runs outside Condense).
+# Secrets are declared with sync: false, so Render asks for them in its dashboard
+# and they never live in this repo.
+services:
+  - type: web
+    name: dabba-bridge
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt aiohttp
+    startCommand: python -m bridge.server
+    healthCheckPath: /healthz
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.9
+      - key: ROLE
+        value: bridge
+      - key: BUS
+        value: kafka
+      - key: TOPIC_PREFIX
+        value: vidhi
+      - key: SIM_SPEED
+        value: "4"
+      - key: KAFKA_SECURITY_PROTOCOL
+        value: SASL_SSL
+      - key: KAFKA_SASL_MECHANISM
+        value: SCRAM-SHA-512
+      - key: KAFKA_BROKERS
+        sync: false
+      - key: KAFKA_USERNAME
+        sync: false
+      - key: KAFKA_PASSWORD
+        sync: false
+      - key: INJECT_TOKEN
+        sync: false

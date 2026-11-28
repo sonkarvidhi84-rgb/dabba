@@ -21,6 +21,7 @@ from typing import Callable, Optional, Sequence
 
 from lib.insertion import (RouteCost, VanPlan, can_carry, cheapest_insertion, remove_stop,
                            route_cost, stop_items)
+from lib.sim import MIN_MS
 from lib.travel import TrafficState
 
 DEFAULT_BUDGET_MS = 150
@@ -51,10 +52,19 @@ def fleet_cost(vans: Sequence[VanPlan], now_ms: int,
     return sum(route_cost(v, None, now_ms, traffic).total for v in vans)
 
 
-def _move(action, order_id, from_van, to_van, delta_min, risk_before, risk_after) -> dict:
-    """Decision dict in the dispatch.plan `decision` shape (minus `explain`)."""
+def _move(action, order_id, from_van, to_van, cost_delta, risk_before, risk_after,
+          eta_before_ms: Optional[int] = None, eta_after_ms: Optional[int] = None) -> dict:
+    """Decision dict in the dispatch.plan `decision` shape (minus `explain`).
+
+    `deltaMin` is the change in the order's predicted arrival in real minutes
+    (negative = it now arrives earlier). The planner's objective change, which mixes
+    travel minutes with lateness and risk penalties, is kept as `costDeltaMin`."""
+    eta_delta = None
+    if eta_before_ms is not None and eta_after_ms is not None:
+        eta_delta = round((eta_after_ms - eta_before_ms) / MIN_MS, 1)
     return {"action": action, "orderId": order_id, "fromVan": from_van, "toVan": to_van,
-            "deltaMin": round(delta_min, 1), "riskBefore": int(round(risk_before * 100)),
+            "deltaMin": eta_delta, "costDeltaMin": round(cost_delta, 1),
+            "riskBefore": int(round(risk_before * 100)),
             "riskAfter": int(round(risk_after * 100))}
 
 
@@ -68,6 +78,7 @@ def two_opt_van(van: VanPlan, now_ms: int, traffic: Optional[TrafficState],
     n = len(stops)
     first_changed = None
     risk_before = {e.order_id: e.risk for e in cur.etas}
+    eta_before = {e.order_id: e.eta_ms for e in cur.etas}
     start_total = cur.total
     improved = True
     while improved and time.perf_counter() < deadline:
@@ -88,9 +99,15 @@ def two_opt_van(van: VanPlan, now_ms: int, traffic: Optional[TrafficState],
     if first_changed is None:
         return van, None, cur
     after = {e.order_id: e.risk for e in cur.etas}
-    oid = str(first_changed)
+    # Name the order that gains the most arrival time (that is what the dispatcher
+    # sees on the card); fall back to the first reordered stop.
+    gains = [(after_e.eta_ms - eta_before[after_e.order_id], after_e.order_id)
+             for after_e in cur.etas if after_e.order_id in eta_before]
+    best = min(gains, default=None)
+    oid = best[1] if best is not None and best[0] < 0 else str(first_changed)
     move = _move("resequence", oid, van.van_id, van.van_id, cur.total - start_total,
-                 risk_before.get(oid, 0.0), after.get(oid, 0.0))
+                 risk_before.get(oid, 0.0), after.get(oid, 0.0),
+                 eta_before.get(oid), next((e.eta_ms for e in cur.etas if e.order_id == oid), None))
     return van.copy(stops), move, cur
 
 
@@ -129,6 +146,7 @@ def improve(vans: Sequence[VanPlan], now_ms: int, traffic: Optional[TrafficState
         if can_move is not None and not can_move(oid, from_id):
             continue
         risk_before = costs[from_id].etas[idx].risk
+        eta_before = costs[from_id].etas[idx].eta_ms
         remaining, _ = remove_stop(src.stops, oid)
         src_after = route_cost(src, remaining, now_ms, traffic)
         others = [v for v in plan if v.van_id != from_id and v.available
@@ -144,7 +162,7 @@ def improve(vans: Sequence[VanPlan], now_ms: int, traffic: Optional[TrafficState
             costs[from_id], costs[ins.van_id] = src_after, ins.cost
             plan = [by_id[v.van_id] for v in plan]
             moves.append(_move("move", oid, from_id, ins.van_id, new - old,
-                               risk_before, ins.eta.risk))
+                               risk_before, ins.eta.risk, eta_before, ins.eta.eta_ms))
 
     # ---- 2. 2-opt per van ------------------------------------------------
     if do_two_opt:

@@ -527,10 +527,12 @@
       deltaEl.textContent = "vs naive –";
       deltaEl.className = "kpi-sub mono";
     }
-    var late = num(n.late) !== null && num(d.late) !== null ? n.late - d.late : null;
-    $("kpi-avoided-sub").textContent = late !== null
-      ? "naive arm: " + fmtNum(n.late) + " late · Dabba: " + fmtNum(d.late) + " late"
-      : "orders Dabba pulled back onto their promise";
+    // late = delivered after promise; at risk = open order whose traffic-aware ETA is
+    // already past its promise (same ETA model for both arms)
+    $("kpi-naive-late").textContent = fmtNum(num(n.late));
+    $("kpi-naive-risk").textContent = fmtNum(num(n.predictedLate));
+    $("kpi-dabba-late").textContent = fmtNum(num(d.late));
+    $("kpi-dabba-risk").textContent = fmtNum(num(d.predictedLate));
     var vans = Object.keys(S.fleet).length || num(S.meta.vanCount, 0);
     $("kpi-active-sub").textContent = "across " + (vans || "–") + " vans";
 
@@ -618,12 +620,19 @@
     var d = obj(e.decision);
     var rb = num(d.riskBefore), ra = num(d.riskAfter);
     var delta = num(d.deltaMin);
+    // assign: deltaMin = extra drive minutes for the van; move/resequence: change in
+    // the order's predicted arrival (negative = sooner)
+    var deltaLbl = delta === null ? "" :
+      (d.action === "assign" ? "detour " : "ETA ") + signed(delta) + " min";
+    var deltaTip = d.action === "assign" ? "Extra drive minutes for the receiving van"
+      : "Change in this order's predicted arrival time";
     var el = document.createElement("article");
     el.className = "decision" + (fresh ? " fresh" : "");
     el.dataset.id = e.id;
     el.innerHTML =
       '<div class="decision-top"><span class="route">' + esc(decisionTitle(e)) + "</span>" +
-      (delta !== null ? '<span class="delta">' + esc(signed(delta)) + " min</span>" : "") + "</div>" +
+      (deltaLbl ? '<span class="delta' + (d.action !== "assign" && delta > 0 ? " later" : "") +
+        '" title="' + esc(deltaTip) + '">' + esc(deltaLbl) + "</span>" : "") + "</div>" +
       (rb !== null || ra !== null
         ? '<div class="risk-row"><span>risk <span class="before">' + esc(rb !== null ? Math.round(rb) + "%" : "–") + "</span> " + ARROW +
           ' <span class="after">' + esc(ra !== null ? Math.round(ra) + "%" : "–") + '</span></span><div class="riskbar"><i></i></div></div>'
@@ -684,7 +693,7 @@
     var box = $("alerts");
     var list = Object.keys(S.alerts).map(function (k) { return S.alerts[k]; });
     $("alert-count").textContent = String(list.length);
-    if (!list.length) { box.innerHTML = '<div class="empty">All promises holding.</div>'; return; }
+    if (!list.length) { box.innerHTML = '<div class="empty">All promises on track.</div>'; return; }
     list.sort(function (a, b) {
       var ra = a.kind === "breach_avoided" ? 1.5 : num(SEV_RANK[a.severity], 2);
       var rb = b.kind === "breach_avoided" ? 1.5 : num(SEV_RANK[b.severity], 2);
@@ -866,7 +875,7 @@
     t.classList.toggle("is-error", !!isError);
     t.hidden = false;
     clearTimeout(t._h);
-    t._h = setTimeout(function () { t.hidden = true; }, 4200);
+    t._h = setTimeout(function () { t.hidden = true; }, msg.length > 90 ? 7000 : 4200);
   }
 
   function startCooldown(btn, seconds) {
@@ -904,7 +913,10 @@
         var label = btn.textContent.trim();
         if (res.status === 200 && res.body.ok) {
           startCooldown(btn, num(res.body.cooldownSec, COOLDOWN_S));
-          toast(label + " injected into traffic.raw · " + str(obj(res.body.event).eventId) + " · watch the re-plan");
+          var ev = obj(res.body.event);
+          var what = str(ev.label, label);
+          toast(what + " injected into traffic.raw · " + str(ev.eventId) +
+            (str(res.body.note) ? " · " + res.body.note : "") + " · watch the re-plan");
         } else if (res.status === 429) {
           startCooldown(btn, num(res.body.retryAfterSec, COOLDOWN_S));
           toast(label + " cooling down · " + num(res.body.retryAfterSec, COOLDOWN_S) + " s", true);

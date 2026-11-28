@@ -27,7 +27,7 @@ from typing import Optional
 from lib import travel, zones
 from lib.config import Config
 from lib.geo import bearing_deg, haversine_km, interpolate, move_toward
-from lib.sim import MIN_MS, SimClock, iso_utc, make_rng, parse_iso_ms, poisson, stamp
+from lib.sim import MIN_MS, SimClock, iso_utc, make_rng, parse_iso_ms, stamp
 from lib.trace import add_hop
 from lib.travel import ROAD_FACTOR, TrafficState
 
@@ -48,8 +48,16 @@ WARM_ORDERS = 12
 EXPRESS_SHARE = 0.2
 EXPRESS_PROMISE_MIN = 30.0
 STANDARD_PROMISE_MIN = (60.0, 120.0)
+# SCENARIO=demo compresses the evening into a 12-minute loop, so it uses
+# quick-commerce promise windows (dark-store "30-minute" / "within the hour"
+# slots) and a warm start whose orders were placed a while ago. Both arms see
+# exactly the same orders and promises.
+DEMO_STANDARD_PROMISE_MIN = (35.0, 70.0)
+DEMO_WARM_LEFT_MIN = {"express": (12.0, 22.0), "standard": (22.0, 50.0)}
+WARM_LEFT_MIN = {"express": (15.0, 28.0), "standard": (35.0, 100.0)}
 DEMO_TIGHT_PROMISE_MIN = 22.0  # the T+3 "tight" express order to Koramangala 5th Block
 DEMO_BEHIND_JAM_PROMISE_MIN = 25.0  # the T+4.5 express pair behind Silk Board
+DEMO_BREAKDOWN_MIN = 20.0       # T+12 VAN-04 breakdown (long enough that waiting it out breaks promises)
 MAX_OPEN_PER_VAN = 15          # back-pressure if nobody is delivering (dispatcher down)
 ORDER_RETENTION_MS = 4 * 60 * MIN_MS
 
@@ -93,10 +101,12 @@ def time_of_day_multiplier(hour_ist: float) -> float:
 
 
 def loop_phase_multiplier(phase: float) -> float:
-    """Demand shape over one demo loop (0.55..1.0): a rush in the middle of the loop
-    and a calmer start/end, so every loop looks the same and backlog can drain."""
+    """Demand shape over one demo loop (0.4..1.0): every loop opens in the evening
+    rush (1.0), eases off mid-loop so the backlog can drain, and ramps back up into
+    the next loop's rush. Starting at the peak makes the first few minutes of a demo
+    show the fleet under real pressure."""
     phase = min(1.0, max(0.0, phase))
-    return 0.55 + 0.45 * math.sin(math.pi * phase) ** 2
+    return 0.7 + 0.3 * math.cos(2.0 * math.pi * phase)
 
 
 @dataclass
@@ -142,6 +152,8 @@ class GenApp:
         self.rng_noise = make_rng(seed, "noise")
         self.rng_scenario = make_rng(seed, "scenario")
         self.rng_fleet = make_rng(seed, "fleet")
+        self.rng_arrivals = make_rng(seed, "arrivals")
+        self.next_arrival: Optional[int] = None    # sim ms of the next candidate arrival
 
         self.traffic = TrafficState()
         self.vans: dict[str, Van] = {}
@@ -196,13 +208,15 @@ class GenApp:
                  len(self.vans), self.cfg.scenario, self.clock.speed, iso_utc(sim),
                  self.loop_ms / MIN_MS)
         self._warm_orders(sim)
+        self._spawn_until(sim)  # schedules the first arrival
         self._emit_gps(now_ms, sim)
 
     def _warm_orders(self, sim: int) -> None:
         """~12 orders already open at T+0 (placed earlier, so less time left)."""
+        windows = DEMO_WARM_LEFT_MIN if self.cfg.scenario == "demo" else WARM_LEFT_MIN
         for _ in range(WARM_ORDERS):
             express = self.rng_orders.random() < EXPRESS_SHARE
-            left = self.rng_orders.uniform(15, 28) if express else self.rng_orders.uniform(35, 100)
+            left = self.rng_orders.uniform(*windows["express" if express else "standard"])
             self._new_order(sim, priority="express" if express else "standard",
                             promise_min=left, warm=True)
 
@@ -231,7 +245,8 @@ class GenApp:
             priority = "express" if rng.random() < EXPRESS_SHARE else "standard"
         express = priority == "express"
         if promise_min is None:
-            promise_min = EXPRESS_PROMISE_MIN if express else rng.uniform(*STANDARD_PROMISE_MIN)
+            std = DEMO_STANDARD_PROMISE_MIN if self.cfg.scenario == "demo" else STANDARD_PROMISE_MIN
+            promise_min = EXPRESS_PROMISE_MIN if express else rng.uniform(*std)
         items = rng.randint(1, 3) if express else rng.randint(1, 8)
         service = rng.choice((2, 3, 3, 4))
         oid = f"ORD-{self._order_seq}"
@@ -386,7 +401,7 @@ class GenApp:
         self._last_sim = sim
 
         self._run_scenario(sim)
-        self._spawn_orders(t0, dt)
+        self._spawn_until(sim)
         # Advance vans in small sub-steps so speed/traffic lookups stay local.
         t = t0
         while t < sim:
@@ -399,17 +414,29 @@ class GenApp:
             self._emit_gps(now_ms, sim)
         self._prune(sim)
 
-    def _spawn_orders(self, t0: int, dt: int) -> None:
-        if dt <= 0 or self.cfg.order_rate_per_min <= 0:
-            return
-        mid = t0 + dt // 2
+    def _demand_mult(self, t: int) -> float:
         if self.cfg.scenario == "demo":
-            mult = loop_phase_multiplier(((mid - self.loop_start) % self.loop_ms) / self.loop_ms)
-        else:
-            mult = time_of_day_multiplier(self.clock.hour_ist(mid))
-        lam = self.cfg.order_rate_per_min * mult * dt / MIN_MS
-        for _ in range(poisson(self.rng_orders, lam)):
-            self._new_order(mid)
+            return loop_phase_multiplier(((t - self.loop_start) % self.loop_ms) / self.loop_ms)
+        return time_of_day_multiplier(self.clock.hour_ist(t))
+
+    def _spawn_until(self, t_end: int) -> None:
+        """Poisson arrivals at ORDER_RATE_PER_MIN x demand curve, generated by thinning
+        on their own RNG stream in sim time. Arrival times and order contents depend
+        only on SEED, not on how wall-clock ticks happen to slice sim time, so the
+        same seed replays the same evening (and the scripted demo beats line up)."""
+        rate = float(self.cfg.order_rate_per_min)
+        if rate <= 0:
+            return
+        if self.next_arrival is None:
+            self.next_arrival = int(t_end + self.rng_arrivals.expovariate(rate) * MIN_MS)
+            return
+        if self.next_arrival < t_end - MAX_CATCHUP_MS:  # after a stall: no order burst
+            self.next_arrival = t_end - MAX_CATCHUP_MS
+        while self.next_arrival <= t_end:
+            t = self.next_arrival
+            self.next_arrival = int(t + max(1.0, self.rng_arrivals.expovariate(rate) * MIN_MS))
+            if self.rng_arrivals.random() < self._demand_mult(t):
+                self._new_order(t)
 
     def _run_scenario(self, sim: int) -> None:
         if self.cfg.scenario == "random":
@@ -422,6 +449,8 @@ class GenApp:
             log.info("demo loop %d starts at sim %s", self.loop_idx, iso_utc(self.loop_start))
         elapsed_min = (sim - self.loop_start) / MIN_MS
         while self.script_pos < len(DEMO_SCRIPT) and DEMO_SCRIPT[self.script_pos][0] <= elapsed_min:
+            # arrivals due before this beat come first, so order ids/contents stay in time order
+            self._spawn_until(int(self.loop_start + DEMO_SCRIPT[self.script_pos][0] * MIN_MS))
             self._fire(DEMO_SCRIPT[self.script_pos][1], sim)
             self.script_pos += 1
 
@@ -442,7 +471,7 @@ class GenApp:
             self._publish_traffic(sim, "jam", "SILK_BOARD", 0.3, 15.0)
         elif action == "breakdown_van04":
             vid = "VAN-04" if "VAN-04" in self.vans else list(self.vans)[-1]
-            self._breakdown(sim, vid, 10.0)
+            self._breakdown(sim, vid, DEMO_BREAKDOWN_MIN)
         elif action == "rain":
             self._publish_traffic(sim, "rain", "CITY", travel.RAIN_FACTOR, 12.0,
                                   label="Heavy rain (city-wide)")
