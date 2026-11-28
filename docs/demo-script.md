@@ -7,7 +7,8 @@ These are talking points, not a teleprompter script. Each beat lists what to sho
 ## Before you record
 
 - **Warm up the board 10 minutes early.** Start `python -m scripts.dev_all` (or open the Condense-fed dashboard) about 10 minutes before recording, so the KPI chart has history and a few deliveries are scored.
-  - If you want the scripted jam on camera rather than the button, restart gen (or `dev_all`) about 1 minute before the live-demo beat. The scripted jam fires at T+6 sim-min, which is **1:30 wall** after start at `SIM_SPEED=4`.
+  - If you want the scripted jam on camera rather than the button, restart gen (or `dev_all`) about 1 minute before the live-demo beat. The scripted jam fires at T+6 sim-min, which is **1:30 wall** after start at `SIM_SPEED=4`. With the same seed, the same orders arrive at the same sim times on every run, so a rehearsal tells you what the take will look like. Each loop opens at peak demand, so the board is busy from the start.
+  - The scripted VAN-04 breakdown fires at T+12 (3:00 wall) and lasts 20 sim-min.
   - The buttons work any time. Each kind has a 20 s cooldown, shown as a ring on the button.
 - **Screen:** 1440x900 if you can (Settings → Display), browser zoom 100%, a single clean browser window, bookmarks bar hidden.
 - **Quiet:** Windows notifications off (Focus assist / Do not disturb), Discord, WhatsApp and mail closed, no Kafka credentials or `.env` visible anywhere. Close the Condense ENV panels before you share the screen.
@@ -57,15 +58,15 @@ Show: the map around the HSR Layout hub with the vans moving; click a van to ope
 
 Show, in order:
 
-1. The **Condense pipeline canvas**. Trace the path with the cursor: dabbagen (Custom Input Connector) → fleetstate → dispatcher → slaguard → Split utility. Point at the topic names on the lines.
+1. The **Condense pipeline canvas**. Trace the path with the cursor: dabbagen (Custom Input Connector) → fleetstate → dispatcher → slaguard → alertrouter. Point at the topic names on the lines.
 2. Click **dispatcher**: show it is Running, with live CPU and memory, and scroll its **logs** to a `replan (...)` line.
 3. Back on the dashboard, the **Pipeline** waterfall: the hop timings of the latest decision.
 
 Say:
 
 - "Each block is its own container on Condense, talking only through Kafka topics with my team prefix."
-- "The three transforms are one image deployed three times; an environment variable picks the role."
-- "The alerts are split into critical and info by Condense's no-code Split utility." (If you are using the alertrouter fallback, say that instead.)
+- "There are two Condense apps built from one repo: the generator as an input connector, and one transform image deployed four times. An environment variable picks the role."
+- "The last transform, alertrouter, splits alerts into critical and info topics."
 - "It's a closed loop: the generator's vans follow the dispatcher's plan, so every decision changes the next GPS ping."
 - "This waterfall is the actual latency of the last decision through the pipeline."
 
@@ -73,9 +74,9 @@ Say:
 
 Show: let one cycle play out per button. Point at the alerts and decisions feeds, the van timeline at the bottom and the dashed grey "naive" route for a selected van.
 
-- **Silk Board jam.** "Watch the order of events: first every route gets fresh ETAs, so the threat shows up as alerts; a moment later it re-plans." Read one decision out loud.
-- **Van breakdown.** "VAN-04 is stuck for twenty minutes. The stops that can't wait move to other vans, each with its own reason; the ones that can wait stay." (If VAN-04 has no stops, the busiest van breaks down instead and a toast says so.)
-- **Rain.** "City-wide slowdown. ETAs stretch everywhere, and it only re-plans where that actually helps."
+- **Silk Board jam.** "Watch the order of events: first every route gets fresh ETAs, so the threat shows up as alerts; a moment later it re-plans." Read one decision out loud; its "arrives N min sooner" is the change in that order's arrival time. (If Silk Board is already jammed, the next free junction is jammed instead and a toast says so.)
+- **Van breakdown.** "VAN-04 is stuck for twenty minutes. The stops that can't wait move to other vans, each with its own reason; the ones that can wait stay." (If VAN-04 has no open stops or is already broken down, the busiest running van breaks down instead and a toast says so.)
+- **Rain.** "City-wide slowdown. ETAs stretch everywhere, and it only re-plans where that actually helps." (If it is already raining, the button makes it a heavier ×0.55 downpour.)
 - Click a van and show the dashed route. "This is what a naive dispatcher would be doing with the same van: nearest van, first come first served, never re-plans."
 
 ### 5. How it thinks (3:15–3:50, one slide)
@@ -117,7 +118,7 @@ Show: the KPI tiles and the Dabba vs naive chart.
 
 | Problem | What to do |
 |---|---|
-| Health pill in the header shows a problem | Check the bridge is running and that it is the only bridge connected to the cluster |
+| Health pill in the header shows a problem | Check the bridge is running and that it is the only bridge connected to the cluster. `/healthz` and `/api/state` on the bridge show whether messages are arriving |
 | Button says it's cooling down | Wait for the ring to finish (20 s) |
 | No decision after a jam | Not every jam threatens an order. Wait for the next scripted jam, or restart gen and wait 1:30 |
 | Numbers look flat | The board needs about 10 minutes of history; keep it running before you record |

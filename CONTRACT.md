@@ -13,13 +13,16 @@ same orders, same traffic and same travel model.
 ## Repo layout
 ```
 dabba/
-  Dockerfile                 python:3.11-slim; pip install -r requirements.txt; CMD ["python","-m","apps.main"]
-  requirements.txt           kafka-python>=2.1
+  Dockerfile                 python:3.11-slim; COPY . .; PYTHONPATH=/app/vendor (no pip step); CMD ["python","-m","apps.main"]
+  requirements.txt           kafka-python>=2.1 (local installs; the image uses vendor/)
+  requirements-bridge.txt    kafka-python + aiohttp (bridge / dev_all)
+  vendor/                    unmodified kafka-python 3.0.13 (Apache-2.0), see Deviations
   apps/main.py               reads ROLE env -> runs apps.<role>.run(bus, cfg)
   apps/gen.py                ROLE=gen        (Condense Custom Input Connector)
   apps/fleetstate.py         ROLE=fleetstate (Condense Custom Transform)
   apps/dispatcher.py         ROLE=dispatcher (Condense Custom Transform)
   apps/slaguard.py           ROLE=slaguard   (Condense Custom Transform)
+  apps/alertrouter.py        ROLE=alertrouter (Condense Custom Transform; alerts.raw -> alerts.critical / alerts.info)
   apps/echo.py               ROLE=echo       (smoke test: consume IN, add field, produce OUT)
   lib/config.py              env parsing -> Config dataclass; topic(name) -> f"{TOPIC_PREFIX}.{name}"
   lib/bus.py                 Bus interface + MemoryBus + KafkaBus (lib/kafka_bus.py)
@@ -32,7 +35,7 @@ dabba/
   lib/localsearch.py         2-opt per van + relocate at-risk orders, time-bounded
   lib/sim.py                 SimClock (SIM_SPEED), seeded RNG helpers
   lib/trace.py               add_hop(msg, stage) -> appends {"stage","ts_ms"} to msg["trace"]
-  bridge/server.py           aiohttp: WS /ws, GET / (dashboard), POST /api/inject, GET /healthz
+  bridge/server.py           aiohttp: WS /ws, GET / (dashboard), POST /api/inject, GET /api/state, GET /api/zones, GET /healthz
   dashboard/index.html, app.js, styles.css
   scripts/dev_all.py         runs gen+fleetstate+dispatcher+slaguard+bridge in ONE process on MemoryBus
   tests/                     pytest
@@ -167,15 +170,23 @@ def build(cfg: lib.config.Config) -> tuple[app, list[str], list[str], int]:
 - `lib/travel.leg_minutes` evaluates the contract formula piecewise on <=0.5 km sub-segments (each with its own midpoint base speed and traffic factor), so legs that only clip a jam polygon are slowed for that part. Movers must use `travel.crow_speed_kmh()` (= road speed / 1.25) for straight-line progress so they match planned ETAs.
 - Sim hour (night regime) is IST. Default sim start is 18:00 IST today; non-gen processes sync with `SimClock.observe(msg["simTs"])`.
 - Optional extra env `KAFKA_SSL_CAFILE` (CA bundle path). Risk inside cost uses probability 0..1 (so `4*risk*w` is at most 8 min for express).
-- `requirements.txt` holds only `kafka-python`; the bridge's `aiohttp` must be added by whoever deploys the bridge from this image.
+- `requirements.txt` holds only `kafka-python`; local bridge runs use `requirements-bridge.txt`. The Docker image vendors aiohttp too, so `ROLE=bridge` also runs on Condense (dabbacore v1.0.2 with HTTPS exposed on 8080).
+- Build: the Condense builder cannot reliably reach PyPI, so `kafka-python` 3.0.13 and `aiohttp` (with its dependencies, Linux cp311 wheels) are vendored unmodified in `vendor/` and the Dockerfile has no pip step; it sets `PYTHONPATH=/app/vendor`. Local runs still install from `requirements.txt`.
+- Deployment as built: two Condense custom applications from this repo. `dabbagen` is published as an Input Connector (`ROLE=gen`). `dabbacore` is published as a Transform (v1.0.1) and deployed four times with `ROLE=fleetstate`, `dispatcher`, `slaguard` and `alertrouter` (alertrouter is used instead of the Split utility). Block ENVs: `ROLE`, `TOPIC_PREFIX` (default `vidhi`), `KAFKA_BROKERS`, `KAFKA_SECURITY_PROTOCOL` (`SASL_SSL`), `KAFKA_SASL_MECHANISM` (`SCRAM-SHA-512`), `KAFKA_USERNAME`, `KAFKA_PASSWORD` (Password type); everything else uses defaults, including the role's built-in IN/OUT topics.
 - Bridge WS protocol (not specified above): first frame `{"type":"snapshot","meta":{simSpeed,vanCount,injectCooldownSec,latestSimTs,lastMsgAgeMs,...},"fleet":[],"plans":[],"alerts":[],"kpi":{}|null,"kpiHistory":[{simTs,dabba,naive,dabbaKm,naiveKm}],"traffic":[],"decisions":[]}`, then `{"type":"batch","items":[{"type":"fleet"|"plan"|"alert"|"kpi"|"traffic"|"decision","data":...}]}` at most 10 Hz. `traffic` data is the full list of active events. `decision` data is `{id,vanId,planVersion,reason,ts,simTs,decision,fromSeq,toSeq,trace}` (deduped by decision content; trace ends with the bridge hop). Bridge adds `prevRiskPct` to breach_avoided alerts (peak earlier critical risk) and `_point` to kpi deltas.
-- `POST /api/inject` breakdown events carry `zoneId` = the van's current zone from fleet.state (or `"FLEET"` if unknown) and are keyed by vanId; injected events carry a single `bridge` trace hop.
-- gen: ORDER_RATE_PER_MIN is the *peak* rate; it is scaled by a peak curve (demo: 0.55-1.0 over each loop, rush mid-loop; random: time-of-day 0.15-1.0). New orders pause above 15 open orders per van (back-pressure if nothing delivers). The T+3 demo express order uses a tight 22-min promise (other express orders 30 min). The demo script repeats each loop; sim time is never reset, and the warm start (12 orders) happens only once.
+- `POST /api/inject` breakdown events carry `zoneId` = the van's current zone from fleet.state (or `"FLEET"` if unknown) and are keyed by vanId; injected events carry a single `bridge` trace hop. Presets: jam ×0.3 / 12 min (default SILK_BOARD), rain ×0.7 / 12 min, breakdown 20 min. The bridge substitutes a target when the default would change nothing: breakdown without `vanId` (or `"auto"`) goes to VAN-04 if it is running with open stops, else the running van with the most open stops; a jam on an already-jammed hotspot goes to the next free hotspot; rain while raining becomes a ×0.55 downpour. The response is `{"ok":true,"event":{...},"note":<string or null>,"cooldownSec":20}`, where `note` says what was substituted.
+- Bridge limits: 20 s cooldown per inject kind (HTTP 429 + `Retry-After`); with `INJECT_TOKEN` set, a missing or wrong `X-Inject-Token` gets 401 (constant-time compare); request bodies capped at 64 KB, WS client messages at 4 KB; a WS client slower than 2 s per frame is dropped.
+- Bridge extra endpoints: `GET /api/state` returns the same snapshot as the first WS frame plus a `health` block; `GET /api/zones` returns the hub and hotspot polygons.
+- gen: ORDER_RATE_PER_MIN is the *peak* rate; it is scaled by a demand curve (demo: 0.4-1.0, `0.7 + 0.3·cos(2π·phase)`, so each loop opens at the peak, dips mid-loop and ramps back up; random: time-of-day 0.15-1.0). Arrivals are generated by thinning in sim time on their own RNG stream (`make_rng(seed, "arrivals")`), so arrival times and order contents depend only on SEED, not on tick timing. New orders pause above 15 open orders per van (back-pressure if nothing delivers). The demo script repeats each loop; sim time is never reset, and the warm start (12 orders) happens only once.
+- Demo promise windows (SCENARIO=demo only): express 30 min, standard 35-70 min (random mode keeps 60-120); warm-start orders have 12-22 min left (express) or 22-50 min (standard). The T+3 express order uses a 22-min promise, the T+4.5 pair 25 min.
+- Demo breakdown: VAN-04 at T+12 lasts 20 sim-min (not 10), long enough that waiting it out breaks promises, so the relocation is visible.
 - gen publishes `{"kind":"clear","reason":"expired"}` on traffic.raw when any event it knows (scenario or injected) reaches `until`, and re-bases injected events whose simTs/until are already past (lagging bridge clock) to start "now". Delivered events also carry `promiseBy`, `onTime`, `lateMin`, `priority`, `lat`, `lon`, `area`.
 - fleet.state carries extra fields `headingDeg`, `zoneLabel`, `nextOrderId`, `loadItems`, `stale`, `heartbeat`. Emitted on change (status/zone/traffic/next order/load, or >=20 m moved) or as a 2 s heartbeat per van.
 - dispatcher/slaguard: on-time = delivery *completed* (delivered event simTs) by promiseBy; gen's `onTime`/`lateMin` win when present. The naive shadow scores at the end of its dwell the same way.
-- dispatch.plan extras: stops also carry `items`, `serviceMin`; plan carries `naivePos` ({lat,lon} of the naive van with the same index) and `available` (false while broken down). For `assign`, `riskBefore` = the order's risk on the runner-up van, `deltaMin` = detour minutes. The broken van's own `breakdown` plan has `decision: null`; each relocated stop is a `move` decision on the receiving van's plan.
-- kpi.compare extras: `naive.activeOrders`, `naive.predictedLate`. `breachesAvoided` counts orders delivered on time by Dabba that the naive shadow delivered late or currently predicts late. `p50LatencyMs` = wall ms from the first `gen` trace hop to the dispatcher (last 500 inputs).
+- dispatch.plan extras: stops also carry `items`, `serviceMin`; plan carries `naivePos` ({lat,lon} of the naive van with the same index) and `available` (false while broken down). For `assign`, `riskBefore` = the order's risk on the runner-up van, `deltaMin` = detour minutes (no `costDeltaMin`). The broken van's own `breakdown` plan has `decision: null`; each relocated stop is a `move` decision on the receiving van's plan.
+- Decision `deltaMin` for `move` / `resequence` is the change in the affected order's predicted arrival (minutes; negative = sooner), not the planning-cost change. The cost change (travel minutes + lateness and risk penalties) is carried separately as `costDeltaMin`. Breakdown moves set `deltaMin` to null if the order's ETA on the broken van is unknown.
+- One `dispatch.plan` message per decision: when a re-plan produces several decisions for one van (e.g. two orders moved onto it), the van's plan is emitted once per decision, moves first, then resequences. Vans with no decision in a periodic re-emit get one plan with `decision: null`.
+- kpi.compare extras: `dabba.predictedLate` and `naive.predictedLate` = open orders whose traffic-aware ETA (same `eta_walk` for both arms) is already past the promise; Dabba's count also includes orders not yet assigned to a van. `naive.activeOrders`. `breachesAvoided` counts orders delivered on time by Dabba that the naive shadow delivered late or currently predicts late. `p50LatencyMs` = wall ms from the first `gen` trace hop to the dispatcher (last 500 inputs).
 - alerts extras: `area`; `breach_avoided` carries `riskBefore`/`riskAfter` (peak critical risk -> new risk). Severities: sla_risk critical/warning, breach_avoided info, late_delivered warning, breakdown critical, stalled warning.
 - New `ROLE=alertrouter` (apps/alertrouter.py): alerts.raw -> alerts.critical (critical) / alerts.info (warning, info); fallback for the Condense Split utility.
 - New optional env `RESYNC_ON_START` (dispatcher, default false): on start, read orders.raw + dispatch.plan from the beginning with a fresh group `${TOPIC_PREFIX}.dispatcher.resync.<ms>` (max 15 s), restore open orders and their last van. Best effort.
